@@ -283,21 +283,71 @@ final class Database {
         }
     }
 
-    static void replaceThesisApplications(List<ThesisApplicationRecord> applications) throws SQLException {
+    static void insertThesisApplication(ThesisApplicationRecord application) throws SQLException {
         try (Connection connection = openConnection()) {
             connection.setAutoCommit(false);
             try {
-                try (var statement = connection.createStatement()) {
-                    statement.executeUpdate("DELETE FROM riwayat_status_pengajuan");
-                    statement.executeUpdate("DELETE FROM pengajuan_skripsi");
+                try (PreparedStatement insert = connection.prepareStatement(applicationInsertSql())) {
+                    bindApplication(insert, application);
+                    insert.executeUpdate();
                 }
-                try (PreparedStatement insertApplication = connection.prepareStatement(
-                        applicationInsertSql());
-                        PreparedStatement insertHistory = connection.prepareStatement(historyInsertSql())) {
-                    for (ThesisApplicationRecord application : applications) {
-                        bindApplication(insertApplication, application);
-                        insertApplication.executeUpdate();
-                        insertHistory(application, insertHistory);
+                try (PreparedStatement history = connection.prepareStatement(historyInsertSql())) {
+                    insertHistory(application, history);
+                }
+                connection.commit();
+            } catch (SQLException | RuntimeException ex) {
+                connection.rollback();
+                throw ex;
+            }
+        }
+    }
+
+    /**
+     * Memperbarui satu pengajuan (UPDATE ... WHERE id = ?). Jika {@code newHistory} tidak null,
+     * baris riwayat status ditambahkan pada transaksi yang sama.
+     */
+    static void updateThesisApplication(
+            ThesisApplicationRecord application, StatusHistoryRecord newHistory) throws SQLException {
+        String sql = "UPDATE pengajuan_skripsi SET nama = ?, nim = ?, program_studi = ?, email = ?, "
+                + "semester = ?, judul = ?, deskripsi = ?, bidang = ?, status = ?, catatan = ?, "
+                + "similarity_score = ?, similarity_compared_title = ?, similarity_compared_nim = ? "
+                + "WHERE id = ?";
+        try (Connection connection = openConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                try (PreparedStatement update = connection.prepareStatement(sql)) {
+                    update.setString(1, application.name());
+                    update.setString(2, application.nim());
+                    update.setString(3, application.program());
+                    update.setString(4, application.email());
+                    update.setString(5, application.semester());
+                    update.setString(6, application.title());
+                    update.setString(7, application.description());
+                    update.setString(8, application.field());
+                    update.setString(9, application.status());
+                    update.setString(10, application.note());
+                    if (application.similarityScore() == null) {
+                        update.setNull(11, java.sql.Types.DOUBLE);
+                    } else {
+                        update.setDouble(11, application.similarityScore());
+                    }
+                    update.setString(12, application.similarityComparedTitle());
+                    update.setString(13, application.similarityComparedNim());
+                    update.setString(14, application.id());
+                    if (update.executeUpdate() != 1) {
+                        throw new SQLException(
+                                "Pengajuan tidak ditemukan. Mungkin sudah dihapus oleh pengguna lain.");
+                    }
+                }
+                if (newHistory != null) {
+                    try (PreparedStatement history = connection.prepareStatement(historyInsertSql())) {
+                        history.setString(1, newHistory.applicationId());
+                        history.setString(2, newHistory.nim());
+                        history.setString(3, newHistory.previousStatus());
+                        history.setString(4, newHistory.newStatus());
+                        history.setString(5, newHistory.changedAt());
+                        history.setString(6, newHistory.note());
+                        history.executeUpdate();
                     }
                 }
                 connection.commit();
@@ -305,6 +355,68 @@ final class Database {
                 connection.rollback();
                 throw ex;
             }
+        }
+    }
+
+    /** Menghapus satu pengajuan; riwayat statusnya ikut terhapus lewat ON DELETE CASCADE. */
+    static void deleteThesisApplication(String id) throws SQLException {
+        try (Connection connection = openConnection();
+                PreparedStatement delete = connection.prepareStatement(
+                        "DELETE FROM pengajuan_skripsi WHERE id = ?")) {
+            delete.setString(1, id);
+            if (delete.executeUpdate() != 1) {
+                throw new SQLException(
+                        "Pengajuan tidak ditemukan. Mungkin sudah dihapus oleh pengguna lain.");
+            }
+        }
+    }
+
+    /** Menambah data mahasiswa baru tanpa menyentuh baris yang sudah ada (INSERT IGNORE). */
+    static void addStudentRecords(List<StudentRecord> students) throws SQLException {
+        try (Connection connection = openConnection()) {
+            connection.setAutoCommit(false);
+            try (PreparedStatement insert = connection.prepareStatement(
+                    "INSERT IGNORE INTO data_mahasiswa "
+                            + "(nim, nama, program_studi, semester, nilai) VALUES (?, ?, ?, ?, ?)")) {
+                for (StudentRecord student : students) {
+                    bindStudent(insert, student);
+                    insert.addBatch();
+                }
+                insert.executeBatch();
+                connection.commit();
+            } catch (SQLException | RuntimeException ex) {
+                connection.rollback();
+                throw ex;
+            }
+        }
+    }
+
+    /**
+     * Membuat akun admin awal jika tabel admin masih kosong. Username dan password dapat diatur
+     * lewat environment variable ADMIN_USERNAME dan ADMIN_PASSWORD; jika tidak diatur dipakai
+     * akun demo (admin / Admin12345). Ganti password demo sebelum aplikasi dipakai sungguhan.
+     *
+     * @return true jika akun admin baru dibuat
+     */
+    static boolean ensureDefaultAdmin() throws SQLException {
+        String username = environmentOrDefault("ADMIN_USERNAME", "admin");
+        char[] password = environmentOrDefault("ADMIN_PASSWORD", "Admin12345").toCharArray();
+        try (Connection connection = openConnection()) {
+            try (PreparedStatement existing = connection.prepareStatement("SELECT 1 FROM admin LIMIT 1");
+                    ResultSet result = existing.executeQuery()) {
+                if (result.next()) {
+                    return false;
+                }
+            }
+            String passwordHash = hashPassword(password);
+            try (PreparedStatement insert = connection.prepareStatement(
+                    "INSERT IGNORE INTO admin (username, password_hash) VALUES (?, ?)")) {
+                insert.setString(1, username.trim());
+                insert.setString(2, passwordHash);
+                return insert.executeUpdate() == 1;
+            }
+        } finally {
+            java.util.Arrays.fill(password, '\0');
         }
     }
 

@@ -81,6 +81,9 @@ public class Main {
         }
         try {
             migrateLegacyFiles();
+            if (Database.ensureDefaultAdmin()) {
+                System.out.println("Akun admin awal dibuat (lihat DEMO-DATABASE.md).");
+            }
             int accountsCreated = provisionDummyStudentAccounts();
             System.out.printf("Akun login mahasiswa dummy siap; akun baru dibuat: %d.%n", accountsCreated);
         } catch (IOException | java.sql.SQLException | IllegalArgumentException ex) {
@@ -104,16 +107,10 @@ public class Main {
                 dummyNims.add(student.nim);
             }
         }
-        if (dummyProfiles.size() != 20 || dummyNims.size() != 20) {
-            throw new IOException(
-                    "Diharapkan 20 profil dummy DEMO-SI-001 sampai DEMO-SI-020; ditemukan "
-                            + dummyNims.size() + ".");
-        }
-        for (int i = 1; i <= 20; i++) {
-            String expectedNim = String.format(Locale.ROOT, "DEMO-SI-%03d", i);
-            if (!dummyNims.contains(expectedNim)) {
-                throw new IOException("Profil dummy " + expectedNim + " tidak ditemukan.");
-            }
+        // Profil dummy bersifat opsional: pada database baru belum ada data, dan mahasiswa
+        // tetap dapat membuat akun sendiri lewat tombol registrasi di halaman login.
+        if (dummyProfiles.isEmpty()) {
+            return 0;
         }
         return Database.ensureDummyStudentAccounts(dummyProfiles);
     }
@@ -144,6 +141,8 @@ public class Main {
             applicationKeys.add(applicationImportKey(application.nim, application.judul));
         }
 
+        List<Student> newStudents = new ArrayList<>();
+        List<ThesisApplication> newApplications = new ArrayList<>();
         int studentsAdded = 0;
         int applicationsAdded = 0;
         int studentDuplicatesSkipped = 0;
@@ -160,11 +159,13 @@ public class Main {
                 applicationDuplicatesSkipped++;
             }
             if (!studentExists) {
-                students.add(new Student(record.name, record.nim, "Sistem Informasi", 8, Double.NaN));
+                Student newStudent = new Student(record.name, record.nim, "Sistem Informasi", 8, Double.NaN);
+                students.add(newStudent);
+                newStudents.add(newStudent);
                 studentsAdded++;
             }
             if (!applicationExists) {
-                applications.add(new ThesisApplication(
+                ThesisApplication newApplication = new ThesisApplication(
                         UUID.randomUUID().toString(),
                         record.name,
                         record.nim,
@@ -176,7 +177,9 @@ public class Main {
                         importResearchField(record.title),
                         record.status,
                         "",
-                        "2026-11-16T00:00:00"));
+                        "2026-11-16T00:00:00");
+                applications.add(newApplication);
+                newApplications.add(newApplication);
                 applicationsAdded++;
             }
         }
@@ -184,11 +187,15 @@ public class Main {
         if (students.size() > 100_000 || applications.size() > 100_000) {
             throw new IOException("Jumlah data setelah import melebihi batas penyimpanan.");
         }
-        if (studentsAdded > 0) {
-            saveStudents(students);
-        }
-        if (applicationsAdded > 0) {
-            ThesisUi.saveApplications(applications);
+        try {
+            if (!newStudents.isEmpty()) {
+                Database.addStudentRecords(newStudents.stream().map(Main::toDatabaseStudent).toList());
+            }
+            for (ThesisApplication application : newApplications) {
+                Database.insertThesisApplication(toDatabaseApplication(application));
+            }
+        } catch (java.sql.SQLException ex) {
+            throw new IOException("Data impor tidak dapat disimpan ke MySQL: " + ex.getMessage(), ex);
         }
         return new ImportSummary(
                 studentsAdded, studentDuplicatesSkipped,
@@ -1152,6 +1159,12 @@ public class Main {
                                 history.changedAt,
                                 history.note))
                         .toList());
+    }
+
+    private static Database.StatusHistoryRecord toDatabaseHistory(StatusHistory history) {
+        return new Database.StatusHistoryRecord(
+                history.applicationId, history.nim, history.previousStatus,
+                history.newStatus, history.changedAt, history.note);
     }
 
     private static List<Database.ThesisApplicationRecord> toDatabaseApplications(
@@ -5840,6 +5853,15 @@ public class Main {
                 return;
             }
 
+            String normalizedNewTitle = normalizeTitle(title);
+            for (ThesisApplication existing : applications) {
+                if (nim.equalsIgnoreCase(existing.nim)
+                        && normalizeTitle(existing.judul).equals(normalizedNewTitle)) {
+                    showWarning("Anda sudah pernah mengajukan judul yang sama. Gunakan judul yang berbeda.");
+                    return;
+                }
+            }
+
             List<SimilarTitle> matches = findSimilarTitles(title, null, loggedInNim);
             if (!matches.isEmpty() && matches.get(0).score > 0.50) {
                 JOptionPane.showMessageDialog(
@@ -5863,7 +5885,7 @@ public class Main {
                 application.similarityComparedNim = closest.application.nim;
             }
             applications.add(application);
-            if (persist()) {
+            if (runDatabaseAction(() -> Database.insertThesisApplication(toDatabaseApplication(application)))) {
                 studentSearch.setText(nim);
                 clearStudentForm();
                 refreshAll();
@@ -5947,7 +5969,7 @@ public class Main {
             application.similarityScore = closest.score;
             application.similarityComparedTitle = closest.application.judul;
             application.similarityComparedNim = closest.application.nim;
-            persist();
+            runDatabaseAction(() -> Database.updateThesisApplication(toDatabaseApplication(application), null));
         }
 
         private String formatSimilarityResult(String title, List<SimilarTitle> matches) {
@@ -6116,7 +6138,10 @@ public class Main {
                         "Ditolak".equals(status) ? note : "");
                 selected.statusHistory.add(historyEntry);
             }
-            if (persist()) {
+            final StatusHistory savedHistory = historyEntry;
+            if (runDatabaseAction(() -> Database.updateThesisApplication(
+                    toDatabaseApplication(selected),
+                    savedHistory == null ? null : toDatabaseHistory(savedHistory)))) {
                 refreshAll();
             } else {
                 selected.status = previousStatus;
@@ -6622,7 +6647,7 @@ public class Main {
                 selected.similarityComparedTitle = null;
                 selected.similarityComparedNim = null;
             }
-            if (persist()) {
+            if (runDatabaseAction(() -> Database.updateThesisApplication(toDatabaseApplication(selected), null))) {
                 refreshAll();
             } else {
                 selected.nama = previousName;
@@ -6651,7 +6676,7 @@ public class Main {
             if (confirm == JOptionPane.YES_OPTION) {
                 int index = applications.indexOf(selected);
                 applications.remove(selected);
-                if (persist()) {
+                if (runDatabaseAction(() -> Database.deleteThesisApplication(selected.id))) {
                     refreshAll();
                 } else if (index >= 0) {
                     applications.add(index, selected);
@@ -6896,12 +6921,18 @@ public class Main {
             bidangInput.setSelectedIndex(0);
         }
 
-        private boolean persist() {
+        @FunctionalInterface
+        private interface DatabaseAction {
+            void run() throws java.sql.SQLException;
+        }
+
+        /** Menjalankan satu operasi database; menampilkan pesan error jelas jika gagal. */
+        private boolean runDatabaseAction(DatabaseAction action) {
             try {
-                saveApplications(applications);
+                action.run();
                 return true;
-            } catch (IOException ex) {
-                showError("Data tidak dapat disimpan: " + ex.getMessage());
+            } catch (java.sql.SQLException ex) {
+                showError("Data tidak dapat disimpan ke database:\n" + ex.getMessage());
                 return false;
             }
         }
@@ -7138,12 +7169,5 @@ public class Main {
             }
         }
 
-        private static void saveApplications(List<ThesisApplication> items) throws IOException {
-            try {
-                Database.replaceThesisApplications(toDatabaseApplications(items));
-            } catch (java.sql.SQLException ex) {
-                throw new IOException("Data pengajuan MySQL tidak dapat disimpan: " + ex.getMessage(), ex);
-            }
-        }
     }
 }
